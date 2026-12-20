@@ -5,11 +5,12 @@
  * Works with any Android (Kotlin/Java/Compose) or Capacitor project.
  * Uses Google Play Android Publisher API v3 directly via Node 20+ built-in crypto + fetch:
  *   1. Auto-detects applicationId from app/build.gradle(.kts) or android/app/build.gradle(.kts)
- *   2. Validates store-listing/metadata/<locale>/ files against Play Console limits
+ *   2. Validates store-listing/metadata/<locale>/ text, changelogs, app-details.json & images
  *   3. Uploads a signed .aab bundle (or promotes an existing versionCode via --promote)
  *   4. Updates the target release track with localized release notes
  *   5. Syncs localized store listings (title, short description, full description)
- *   6. Commits the Play Console edit transactionally
+ *   6. Optionally syncs contact details (app-details.json) and store graphics/screenshots (--sync-images)
+ *   7. Commits the Play Console edit transactionally
  *
  * Authentication (first match wins):
  *   1. --key <path/to/service-account.json>
@@ -34,7 +35,19 @@ const LIMITS = {
   shortDescription: 80,
   fullDescription: 4000,
   changelog: 500,
+  maxScreenshotsPerType: 8,
 };
+
+const SINGLE_IMAGE_FILES = [
+  { file: 'icon', imageType: 'icon' },
+  { file: 'featureGraphic', imageType: 'featureGraphic' },
+];
+
+const SCREENSHOT_DIRS = [
+  { dir: 'phoneScreenshots', imageType: 'phoneScreenshots' },
+  { dir: 'sevenInchScreenshots', imageType: 'sevenInchScreenshots' },
+  { dir: 'tenInchScreenshots', imageType: 'tenInchScreenshots' },
+];
 
 function detectPackageName(rootDir) {
   const candidates = [
@@ -71,6 +84,7 @@ function parseArgs(argv) {
     keyPath: null,
     listingsOnly: false,
     skipListings: false,
+    syncImages: false,
     dryRun: false,
   };
   for (let i = 0; i < argv.length; i++) {
@@ -84,10 +98,11 @@ function parseArgs(argv) {
     else if (a === '--key') opts.keyPath = path.resolve(argv[++i]);
     else if (a === '--listings-only') opts.listingsOnly = true;
     else if (a === '--skip-listings') opts.skipListings = true;
+    else if (a === '--sync-images') opts.syncImages = true;
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--help' || a === '-h') {
       console.log(
-        'Usage: node play-publish.mjs [--package <appId>] [--aab <path>] [--promote <versionCode>] [--track internal|alpha|beta|production] [--status draft|completed] [--metadata-dir <dir>] [--listings-only] [--skip-listings] [--key <json>] [--dry-run]'
+        'Usage: node play-publish.mjs [--package <appId>] [--aab <path>] [--promote <versionCode>] [--track internal|alpha|beta|production] [--status draft|completed] [--metadata-dir <dir>] [--listings-only] [--skip-listings] [--sync-images] [--key <json>] [--dry-run]'
       );
       process.exit(0);
     } else {
@@ -112,25 +127,80 @@ function readTrimmed(filePath) {
   return fs.readFileSync(filePath, 'utf8').replace(/\r\n/g, '\n').trim();
 }
 
-function loadAndValidateMetadata(metadataDir, required) {
+function imageContentType(filePath) {
+  const ext = path.extname(filePath).toLowerCase();
+  if (ext === '.png') return 'image/png';
+  if (ext === '.jpg' || ext === '.jpeg') return 'image/jpeg';
+  return null;
+}
+
+function collectLocaleImages(localeDir, lang, errors) {
+  const imagesRoot = path.join(localeDir, 'images');
+  if (!fs.existsSync(imagesRoot)) return [];
+  const uploads = [];
+
+  for (const { file, imageType } of SINGLE_IMAGE_FILES) {
+    for (const ext of ['.png', '.jpg', '.jpeg']) {
+      const candidate = path.join(imagesRoot, `${file}${ext}`);
+      if (fs.existsSync(candidate)) {
+        uploads.push({ language: lang, imageType, files: [candidate] });
+        break;
+      }
+    }
+  }
+
+  for (const { dir, imageType } of SCREENSHOT_DIRS) {
+    const shotDir = path.join(imagesRoot, dir);
+    if (!fs.existsSync(shotDir)) continue;
+    const files = fs
+      .readdirSync(shotDir, { withFileTypes: true })
+      .filter(d => d.isFile() && imageContentType(d.name))
+      .map(d => path.join(shotDir, d.name))
+      .sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
+    if (files.length > LIMITS.maxScreenshotsPerType) {
+      errors.push(`${lang}/${dir}: found ${files.length} images (max ${LIMITS.maxScreenshotsPerType})`);
+    } else if (files.length > 0) {
+      uploads.push({ language: lang, imageType, files });
+    }
+  }
+  return uploads;
+}
+
+function loadAndValidateMetadata(metadataDir, required, syncImages) {
   if (!fs.existsSync(metadataDir)) {
     if (required) throw new Error(`Metadata directory not found: ${metadataDir}`);
-    return { listings: [], releaseNotes: [] };
+    return { listings: [], releaseNotes: [], appDetails: null, imageGroups: [] };
   }
+
+  const errors = [];
+  let appDetails = null;
+  const detailsPath = path.join(metadataDir, 'app-details.json');
+  if (fs.existsSync(detailsPath)) {
+    try {
+      const parsed = JSON.parse(fs.readFileSync(detailsPath, 'utf8'));
+      appDetails = {};
+      for (const k of ['defaultLanguage', 'contactEmail', 'contactWebsite', 'contactPhone']) {
+        if (typeof parsed[k] === 'string' && parsed[k].trim()) appDetails[k] = parsed[k].trim();
+      }
+      if (Object.keys(appDetails).length === 0) appDetails = null;
+    } catch (e) {
+      errors.push(`app-details.json: invalid JSON (${e.message})`);
+    }
+  }
+
   const locales = fs
     .readdirSync(metadataDir, { withFileTypes: true })
-    .filter(d => d.isDirectory())
+    .filter(d => d.isDirectory() && d.name !== 'images')
     .map(d => d.name)
     .sort();
 
-  if (locales.length === 0) {
-    if (required) throw new Error(`No locale directories found in ${metadataDir}`);
-    return { listings: [], releaseNotes: [] };
+  if (locales.length === 0 && required) {
+    throw new Error(`No locale directories found in ${metadataDir}`);
   }
 
   const listings = [];
   const releaseNotes = [];
-  const errors = [];
+  const imageGroups = [];
 
   for (const lang of locales) {
     const dir = path.join(metadataDir, lang);
@@ -159,12 +229,16 @@ function loadAndValidateMetadata(metadataDir, required) {
     }
 
     listings.push({ language: lang, title, shortDescription, fullDescription });
+
+    if (syncImages) {
+      imageGroups.push(...collectLocaleImages(dir, lang, errors));
+    }
   }
 
   if (errors.length > 0) {
     throw new Error(`Play Store metadata validation failed:\n  - ${errors.join('\n  - ')}`);
   }
-  return { listings, releaseNotes };
+  return { listings, releaseNotes, appDetails, imageGroups };
 }
 
 function loadServiceAccount(keyPath) {
@@ -259,7 +333,11 @@ async function apiRequest(url, { method = 'GET', token, body, contentType = 'app
 async function main() {
   const opts = parseArgs(process.argv.slice(2));
   const needMetadata = opts.listingsOnly || !opts.skipListings;
-  const { listings, releaseNotes } = loadAndValidateMetadata(opts.metadataDir, opts.listingsOnly);
+  const { listings, releaseNotes, appDetails, imageGroups } = loadAndValidateMetadata(
+    opts.metadataDir,
+    opts.listingsOnly,
+    opts.syncImages
+  );
 
   console.log(`Package: ${opts.packageName}`);
   if (listings.length > 0) {
@@ -267,6 +345,13 @@ async function main() {
     console.log(`Validated ${releaseNotes.length} localized release note(s).`);
   } else if (needMetadata) {
     console.log('No store-listing/metadata/ directory found — will skip store listing sync.');
+  }
+  if (appDetails) {
+    console.log(`Validated app-details.json fields: ${Object.keys(appDetails).join(', ')}`);
+  }
+  if (opts.syncImages) {
+    const totalImages = imageGroups.reduce((n, g) => n + g.files.length, 0);
+    console.log(`Validated ${totalImages} store image(s) across ${imageGroups.length} group(s).`);
   }
 
   if (opts.promoteVersionCode) {
@@ -327,6 +412,15 @@ async function main() {
     });
   }
 
+  if (!opts.skipListings && appDetails) {
+    await apiRequest(`${API_BASE}/applications/${opts.packageName}/edits/${editId}/details`, {
+      method: 'PATCH',
+      token,
+      body: JSON.stringify(appDetails),
+    });
+    console.log(`Synced app contact details (${Object.keys(appDetails).join(', ')})`);
+  }
+
   if (!opts.skipListings && listings.length > 0) {
     for (const listing of listings) {
       await apiRequest(
@@ -338,6 +432,30 @@ async function main() {
         }
       );
       console.log(`Synced store listing: ${listing.language} ("${listing.title}")`);
+    }
+  }
+
+  if (opts.syncImages && imageGroups.length > 0) {
+    for (const group of imageGroups) {
+      const lang = encodeURIComponent(group.language);
+      const type = encodeURIComponent(group.imageType);
+      await apiRequest(`${API_BASE}/applications/${opts.packageName}/edits/${editId}/listings/${lang}/${type}`, {
+        method: 'DELETE',
+        token,
+        contentType: null,
+      });
+      for (const file of group.files) {
+        await apiRequest(
+          `${UPLOAD_BASE}/applications/${opts.packageName}/edits/${editId}/listings/${lang}/${type}?uploadType=media`,
+          {
+            method: 'POST',
+            token,
+            contentType: imageContentType(file),
+            body: fs.readFileSync(file),
+          }
+        );
+      }
+      console.log(`Uploaded ${group.files.length} image(s) for ${group.language}/${group.imageType}`);
     }
   }
 

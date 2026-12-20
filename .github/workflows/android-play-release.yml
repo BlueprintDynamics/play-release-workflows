@@ -63,9 +63,13 @@ on:
         type: string
         default: 'draft'
       sync_listings:
-        description: 'Sync localized store listings from store-listing/metadata/ if present'
+        description: 'Sync localized store listings & app-details.json from store-listing/metadata/'
         type: boolean
         default: true
+      sync_images:
+        description: 'Upload icon, feature graphic, and screenshots from store-listing/metadata/<locale>/images/'
+        type: boolean
+        default: false
       listings_only:
         description: 'Only sync localized store listings (skip AAB build & upload)'
         type: boolean
@@ -122,7 +126,9 @@ jobs:
           fi
           pkg_arg=""
           [ -n "${{ inputs.package_name }}" ] && pkg_arg="--package ${{ inputs.package_name }}"
-          node .play-publisher/scripts/play-publish.mjs --listings-only $pkg_arg
+          img_arg=""
+          [ "${{ inputs.sync_images }}" = "true" ] && img_arg="--sync-images"
+          node .play-publisher/scripts/play-publish.mjs --listings-only $pkg_arg $img_arg
 
       - name: Setup Bun (if needed)
         if: ${{ inputs.listings_only != true && (contains(inputs.web_install_cmd, 'bun') || contains(inputs.web_build_cmd, 'bun')) }}
@@ -205,6 +211,7 @@ jobs:
           args="--aab ${{ steps.meta.outputs.aab }} --track ${{ inputs.play_track }} --status ${{ inputs.release_status }}"
           [ -n "${{ inputs.package_name }}" ] && args="$args --package ${{ inputs.package_name }}"
           [ "${{ inputs.sync_listings }}" != "true" ] && args="$args --skip-listings"
+          [ "${{ inputs.sync_images }}" = "true" ] && args="$args --sync-images"
           node .play-publisher/scripts/play-publish.mjs $args
 
       - name: Clean up signing files
