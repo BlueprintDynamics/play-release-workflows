@@ -1,0 +1,212 @@
+# Reusable GitHub Actions workflow for all Blueprint Dynamics LLC Android apps.
+# Supports both native Android (Kotlin/Java/Compose) and Capacitor web-to-Android projects.
+#
+# Calling repo example (.github/workflows/release.yml):
+#
+#   name: Build & publish release
+#   on:
+#     push:
+#       branches: [main]
+#     workflow_dispatch:
+#   jobs:
+#     release:
+#       uses: BlueprintDynamics/play-release-workflows/.github/workflows/android-play-release.yml@main
+#       with:
+#         android_dir: '.'          # or 'android' for Capacitor apps
+#         play_track: 'internal'    # internal | alpha | beta | production
+#         release_status: 'draft'   # draft | completed
+#       secrets: inherit
+
+name: Reusable Android Play Release
+
+on:
+  workflow_call:
+    inputs:
+      android_dir:
+        description: 'Directory containing gradlew (e.g. "." for native Android, "android" for Capacitor)'
+        type: string
+        default: '.'
+      gradle_task:
+        description: 'Gradle task to build the release bundle'
+        type: string
+        default: ':app:bundleRelease'
+      aab_path:
+        description: 'Path to the built .aab relative to repo root (leave blank to auto-detect)'
+        type: string
+        default: ''
+      package_name:
+        description: 'Android applicationId (leave blank to auto-detect from build.gradle/build.gradle.kts)'
+        type: string
+        default: ''
+      java_version:
+        description: 'JDK version for Gradle'
+        type: string
+        default: '21'
+      web_install_cmd:
+        description: 'Optional command to install web deps before Capacitor sync (e.g. "bun install --frozen-lockfile")'
+        type: string
+        default: ''
+      web_build_cmd:
+        description: 'Optional command to build web assets (e.g. "VITE_ANDROID_ONLY=true bun run build && npx cap sync android")'
+        type: string
+        default: ''
+      publish_to_play:
+        description: 'Publish to Google Play Console when PLAY_SERVICE_ACCOUNT_JSON secret is set'
+        type: boolean
+        default: true
+      play_track:
+        description: 'Google Play track (internal | alpha | beta | production)'
+        type: string
+        default: 'internal'
+      release_status:
+        description: 'Google Play release status (draft | completed)'
+        type: string
+        default: 'draft'
+      sync_listings:
+        description: 'Sync localized store listings from store-listing/metadata/ if present'
+        type: boolean
+        default: true
+      listings_only:
+        description: 'Only sync localized store listings (skip AAB build & upload)'
+        type: boolean
+        default: false
+    secrets:
+      KEYSTORE_BASE64:
+        required: false
+      KEYSTORE_PASSWORD:
+        required: false
+      KEY_ALIAS:
+        required: false
+      KEY_PASSWORD:
+        required: false
+      PLAY_SERVICE_ACCOUNT_JSON:
+        required: false
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout app repository
+        uses: actions/checkout@v4
+
+      - name: Checkout Blueprint Dynamics publisher script
+        uses: actions/checkout@v4
+        with:
+          repository: BlueprintDynamics/play-release-workflows
+          path: .play-publisher
+          sparse-checkout: scripts
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Validate Play Store metadata (if present)
+        run: |
+          if [ -d "store-listing/metadata" ]; then
+            pkg_arg=""
+            [ -n "${{ inputs.package_name }}" ] && pkg_arg="--package ${{ inputs.package_name }}"
+            node .play-publisher/scripts/play-publish.mjs --dry-run --listings-only $pkg_arg
+          else
+            echo "No store-listing/metadata directory; skipping metadata check."
+          fi
+
+      - name: Sync listings only
+        if: ${{ inputs.listings_only == true }}
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -z "$PLAY_SERVICE_ACCOUNT_JSON" ]; then
+            echo "::error::Missing PLAY_SERVICE_ACCOUNT_JSON secret."
+            exit 1
+          fi
+          pkg_arg=""
+          [ -n "${{ inputs.package_name }}" ] && pkg_arg="--package ${{ inputs.package_name }}"
+          node .play-publisher/scripts/play-publish.mjs --listings-only $pkg_arg
+
+      - name: Setup Bun (if needed)
+        if: ${{ inputs.listings_only != true && (contains(inputs.web_install_cmd, 'bun') || contains(inputs.web_build_cmd, 'bun')) }}
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build web assets (optional)
+        if: ${{ inputs.listings_only != true && (inputs.web_install_cmd != '' || inputs.web_build_cmd != '') }}
+        run: |
+          if [ -n "${{ inputs.web_install_cmd }}" ]; then
+            ${{ inputs.web_install_cmd }}
+          fi
+          if [ -n "${{ inputs.web_build_cmd }}" ]; then
+            ${{ inputs.web_build_cmd }}
+          fi
+
+      - uses: actions/setup-java@v4
+        if: ${{ inputs.listings_only != true }}
+        with:
+          distribution: temurin
+          java-version: ${{ inputs.java_version }}
+          cache: gradle
+
+      - name: Set up Android signing
+        if: ${{ inputs.listings_only != true }}
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          for s in KEYSTORE_BASE64 KEYSTORE_PASSWORD KEY_ALIAS KEY_PASSWORD; do
+            [ -n "${!s}" ] || { echo "::error::Missing secret: $s"; exit 1; }
+          done
+          echo "$KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/upload.jks"
+          {
+            echo "storeFile=$RUNNER_TEMP/upload.jks"
+            echo "storePassword=$KEYSTORE_PASSWORD"
+            echo "keyAlias=$KEY_ALIAS"
+            echo "keyPassword=$KEY_PASSWORD"
+          } > "${{ inputs.android_dir }}/keystore.properties"
+
+      - name: Build signed release bundle
+        if: ${{ inputs.listings_only != true }}
+        working-directory: ${{ inputs.android_dir }}
+        run: |
+          chmod +x gradlew
+          ./gradlew --no-daemon ${{ inputs.gradle_task }}
+
+      - name: Resolve AAB path & version
+        if: ${{ inputs.listings_only != true }}
+        id: meta
+        run: |
+          aab="${{ inputs.aab_path }}"
+          if [ -z "$aab" ]; then
+            if [ "${{ inputs.android_dir }}" = "." ]; then
+              aab="app/build/outputs/bundle/release/app-release.aab"
+            else
+              aab="${{ inputs.android_dir }}/app/build/outputs/bundle/release/app-release.aab"
+            fi
+          fi
+          echo "aab=$aab" >> "$GITHUB_OUTPUT"
+          keytool -printcert -jarfile "$aab" | grep -E "Owner|SHA256" || true
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ inputs.listings_only != true }}
+        with:
+          name: app-release-aab
+          path: ${{ steps.meta.outputs.aab }}
+          retention-days: 30
+
+      - name: Publish to Google Play Console
+        if: ${{ inputs.listings_only != true && inputs.publish_to_play == true }}
+        env:
+          PLAY_SERVICE_ACCOUNT_JSON: ${{ secrets.PLAY_SERVICE_ACCOUNT_JSON }}
+        run: |
+          if [ -z "$PLAY_SERVICE_ACCOUNT_JSON" ]; then
+            echo "PLAY_SERVICE_ACCOUNT_JSON secret not set — skipping automatic Play Console upload."
+            exit 0
+          fi
+          args="--aab ${{ steps.meta.outputs.aab }} --track ${{ inputs.play_track }} --status ${{ inputs.release_status }}"
+          [ -n "${{ inputs.package_name }}" ] && args="$args --package ${{ inputs.package_name }}"
+          [ "${{ inputs.sync_listings }}" != "true" ] && args="$args --skip-listings"
+          node .play-publisher/scripts/play-publish.mjs $args
+
+      - name: Clean up signing files
+        if: always()
+        run: rm -f "$RUNNER_TEMP/upload.jks" "${{ inputs.android_dir }}/keystore.properties"
