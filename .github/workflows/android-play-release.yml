@@ -85,6 +85,8 @@ on:
         required: false
       PLAY_SERVICE_ACCOUNT_JSON:
         required: false
+      REVENUECAT_ANDROID_API_KEY:
+        required: false
 
 jobs:
   release:
@@ -173,6 +175,8 @@ jobs:
       - name: Build signed release bundle
         if: ${{ inputs.listings_only != true }}
         working-directory: ${{ inputs.android_dir }}
+        env:
+          REVENUECAT_ANDROID_API_KEY: ${{ secrets.REVENUECAT_ANDROID_API_KEY }}
         run: |
           chmod +x gradlew
           ./gradlew --no-daemon ${{ inputs.gradle_task }}
