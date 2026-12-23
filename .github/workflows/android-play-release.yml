@@ -57,11 +57,15 @@ on:
       play_track:
         description: 'Google Play track (internal | alpha | beta | production)'
         type: string
-        default: 'internal'
+        default: 'production'
       release_status:
         description: 'Google Play release status (draft | completed)'
         type: string
-        default: 'draft'
+        default: 'completed'
+      update_priority:
+        description: 'Google Play inAppUpdatePriority (0-5; 2=normal update, 4-5=mandatory immediate update)'
+        type: string
+        default: '2'
       sync_listings:
         description: 'Sync localized store listings & app-details.json from store-listing/metadata/'
         type: boolean
@@ -212,7 +216,7 @@ jobs:
             echo "PLAY_SERVICE_ACCOUNT_JSON secret not set — skipping automatic Play Console upload."
             exit 0
           fi
-          args="--aab ${{ steps.meta.outputs.aab }} --track ${{ inputs.play_track }} --status ${{ inputs.release_status }}"
+          args="--aab ${{ steps.meta.outputs.aab }} --track ${{ inputs.play_track }} --status ${{ inputs.release_status }} --priority ${{ inputs.update_priority }}"
           [ -n "${{ inputs.package_name }}" ] && args="$args --package ${{ inputs.package_name }}"
           [ "${{ inputs.sync_listings }}" != "true" ] && args="$args --skip-listings"
           [ "${{ inputs.sync_images }}" = "true" ] && args="$args --sync-images"

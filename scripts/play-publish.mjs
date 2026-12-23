@@ -80,6 +80,7 @@ function parseArgs(argv) {
     metadataDir: path.join(CWD, 'store-listing', 'metadata'),
     track: 'internal',
     status: 'draft',
+    priority: 2,
     promoteVersionCode: null,
     keyPath: null,
     listingsOnly: false,
@@ -94,6 +95,7 @@ function parseArgs(argv) {
     else if (a === '--metadata-dir') opts.metadataDir = path.resolve(argv[++i]);
     else if (a === '--track') opts.track = argv[++i];
     else if (a === '--status') opts.status = argv[++i];
+    else if (a === '--priority') opts.priority = Number(argv[++i]);
     else if (a === '--promote') opts.promoteVersionCode = String(argv[++i]);
     else if (a === '--key') opts.keyPath = path.resolve(argv[++i]);
     else if (a === '--listings-only') opts.listingsOnly = true;
@@ -102,7 +104,7 @@ function parseArgs(argv) {
     else if (a === '--dry-run') opts.dryRun = true;
     else if (a === '--help' || a === '-h') {
       console.log(
-        'Usage: node play-publish.mjs [--package <appId>] [--aab <path>] [--promote <versionCode>] [--track internal|alpha|beta|production] [--status draft|completed] [--metadata-dir <dir>] [--listings-only] [--skip-listings] [--sync-images] [--key <json>] [--dry-run]'
+        'Usage: node play-publish.mjs [--package <appId>] [--aab <path>] [--promote <versionCode>] [--track internal|alpha|beta|production] [--status draft|completed] [--priority 0..5] [--metadata-dir <dir>] [--listings-only] [--skip-listings] [--sync-images] [--key <json>] [--dry-run]'
       );
       process.exit(0);
     } else {
@@ -119,6 +121,9 @@ function parseArgs(argv) {
   if (!validTracks.has(opts.track)) throw new Error(`Invalid --track "${opts.track}" (expected internal|alpha|beta|production)`);
   const validStatus = new Set(['draft', 'completed']);
   if (!validStatus.has(opts.status)) throw new Error(`Invalid --status "${opts.status}" (expected draft|completed)`);
+  if (!Number.isInteger(opts.priority) || opts.priority < 0 || opts.priority > 5) {
+    throw new Error(`Invalid --priority "${opts.priority}" (expected integer 0..5)`);
+  }
   return opts;
 }
 
@@ -401,10 +406,16 @@ async function main() {
       console.log(`Uploaded AAB versionCode=${versionCode}`);
     }
 
-    const release = { versionCodes: [versionCode], status: opts.status };
+    const release = {
+      versionCodes: [versionCode],
+      status: opts.status,
+      inAppUpdatePriority: opts.priority,
+    };
     if (releaseNotes.length > 0) release.releaseNotes = releaseNotes;
 
-    console.log(`Updating track "${opts.track}" (versionCode=${versionCode}, status="${opts.status}")...`);
+    console.log(
+      `Updating track "${opts.track}" (versionCode=${versionCode}, status="${opts.status}", inAppUpdatePriority=${opts.priority})...`
+    );
     await apiRequest(`${API_BASE}/applications/${opts.packageName}/edits/${editId}/tracks/${opts.track}`, {
       method: 'PUT',
       token,
